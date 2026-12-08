@@ -8,6 +8,7 @@ import {
 	useCallback,
 	useEffect,
 	useRef,
+	useMemo,
 } from "react"
 import { getLocalStorageItem } from "../utils/safeLocalStorage"
 import {
@@ -85,12 +86,18 @@ export function FileShareProvider({ children }: { children: React.ReactNode }) {
 
 	const esRef = useRef<EventSource | null>(null)
 	const reqSeqRef = useRef(0)
+	const directoryAbortRef = useRef<AbortController | null>(null)
+	const uploadXhrsRef = useRef<Set<XMLHttpRequest>>(new Set())
+	const uploadSequenceRef = useRef(0)
 	const currentPathRef = useRef("")
 	const overlayOpenRef = useRef(overlayOpen)
 	overlayOpenRef.current = overlayOpen
 
 	const fetchDirectory = useCallback(async (dirPath?: string) => {
 		const seq = ++reqSeqRef.current
+		directoryAbortRef.current?.abort()
+		const controller = new AbortController()
+		directoryAbortRef.current = controller
 		setIsLoadingDir(true)
 		setSelectedItem(null)
 		try {
@@ -98,6 +105,7 @@ export function FileShareProvider({ children }: { children: React.ReactNode }) {
 			const url = `/api/files/browse${dirPath ? `?path=${encodeURIComponent(dirPath)}` : ""}${token ? `${dirPath ? "&" : "?"}token=${encodeURIComponent(token)}` : ""}`
 			const res = await fetch(url, {
 				headers: token ? { Authorization: `Bearer ${token}` } : {},
+				signal: controller.signal,
 			})
 			if (!res.ok) {
 				throw new Error(`Directory browse failed with status ${res.status}`)
@@ -114,11 +122,24 @@ export function FileShareProvider({ children }: { children: React.ReactNode }) {
 				setDirectoryItems(data.items ?? [])
 			}
 		} catch (e) {
-			console.error("Failed to browse directory:", e)
+			if (!controller.signal.aborted) {
+				console.error("Failed to browse directory:", e)
+			}
 		} finally {
+			if (directoryAbortRef.current === controller) {
+				directoryAbortRef.current = null
+			}
 			if (seq === reqSeqRef.current) {
 				setIsLoadingDir(false)
 			}
+		}
+	}, [])
+
+	useEffect(() => {
+		return () => {
+			directoryAbortRef.current?.abort()
+			for (const xhr of uploadXhrsRef.current) xhr.abort()
+			uploadXhrsRef.current.clear()
 		}
 	}, [])
 
@@ -159,7 +180,7 @@ export function FileShareProvider({ children }: { children: React.ReactNode }) {
 
 	const uploadFile = useCallback(
 		async (file: File): Promise<string> => {
-			const tempId = `upload-${Date.now()}`
+			const tempId = `upload-${crypto.randomUUID?.() ?? `${Date.now()}-${++uploadSequenceRef.current}`}`
 			setUploadProgress((p) => ({ ...p, [tempId]: 0 }))
 
 			const formData = new FormData()
@@ -169,17 +190,36 @@ export function FileShareProvider({ children }: { children: React.ReactNode }) {
 
 			return new Promise<string>((resolve, reject) => {
 				const xhr = new XMLHttpRequest()
+				uploadXhrsRef.current.add(xhr)
+				let settled = false
+				const cleanup = () => uploadXhrsRef.current.delete(xhr)
+				const fail = (error: Error) => {
+					if (settled) return
+					settled = true
+					cleanup()
+					setUploadProgress((p) => {
+						const next = { ...p }
+						delete next[tempId]
+						return next
+					})
+					reject(error)
+				}
 				xhr.open("POST", `/api/files/upload${authQuery()}`)
 				if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`)
 
 				xhr.upload.onprogress = (e) => {
 					if (e.lengthComputable) {
 						const pct = Math.round((e.loaded / e.total) * 100)
-						setUploadProgress((p) => ({ ...p, [tempId]: pct }))
+						setUploadProgress((p) =>
+							p[tempId] === pct ? p : { ...p, [tempId]: pct },
+						)
 					}
 				}
 
 				xhr.onload = () => {
+					if (settled) return
+					settled = true
+					cleanup()
 					setUploadProgress((p) => {
 						const next = { ...p }
 						delete next[tempId]
@@ -189,7 +229,9 @@ export function FileShareProvider({ children }: { children: React.ReactNode }) {
 						try {
 							const resp = JSON.parse(xhr.responseText) as { fileId?: string }
 							const realId = resp.fileId ?? tempId
-							fetchDirectory(currentPathRef.current || undefined)
+							if (esRef.current?.readyState !== EventSource.OPEN) {
+								fetchDirectory(currentPathRef.current || undefined)
+							}
 							resolve(realId)
 						} catch (err) {
 							reject(
@@ -210,14 +252,8 @@ export function FileShareProvider({ children }: { children: React.ReactNode }) {
 					}
 				}
 
-				xhr.onerror = () => {
-					setUploadProgress((p) => {
-						const next = { ...p }
-						delete next[tempId]
-						return next
-					})
-					reject(new Error("Network error during upload"))
-				}
+				xhr.onerror = () => fail(new Error("Network error during upload"))
+				xhr.onabort = () => fail(new Error("Upload was aborted"))
 
 				xhr.send(formData)
 			})
@@ -238,34 +274,53 @@ export function FileShareProvider({ children }: { children: React.ReactNode }) {
 
 	const deleteFile = useCallback(async (fileId: string) => {
 		const token = getToken()
-		await fetch(
+		const res = await fetch(
 			`/api/files?fileId=${encodeURIComponent(fileId)}${token ? `&token=${encodeURIComponent(token)}` : ""}`,
 			{
 				method: "DELETE",
 				headers: token ? { Authorization: `Bearer ${token}` } : {},
 			},
 		)
+		if (!res.ok) {
+			throw new Error(`File deletion failed with status ${res.status}`)
+		}
 	}, [])
 
-	return (
-		<FileShareContext.Provider
-			value={{
+	const contextValue = useMemo(
+		() => ({
+			sharedFiles,
+			uploadFile,
+			deleteFile,
+			overlayOpen,
+			setOverlayOpen,
+			uploadProgress,
+			currentPath,
+			parentPath,
+			directoryItems,
+			selectedItem,
+			setSelectedItem,
+			isLoadingDir,
+			fetchDirectory,
+			downloadFileByPath,
+		}),
+			[
 				sharedFiles,
 				uploadFile,
 				deleteFile,
 				overlayOpen,
-				setOverlayOpen,
 				uploadProgress,
 				currentPath,
 				parentPath,
 				directoryItems,
 				selectedItem,
-				setSelectedItem,
 				isLoadingDir,
 				fetchDirectory,
 				downloadFileByPath,
-			}}
-		>
+			],
+		)
+
+	return (
+		<FileShareContext.Provider value={contextValue}>
 			{children}
 		</FileShareContext.Provider>
 	)
